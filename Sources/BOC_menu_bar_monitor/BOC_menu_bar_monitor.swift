@@ -1045,7 +1045,7 @@ struct MenuContentView: View {
                 openWindow(id: "dashboard")
             }
 
-            Menu("🏦 Monitoring: \(store.selectedCurrency.code)") {
+            Menu("💹 Monitoring: \(store.selectedCurrency.code)") {
                 ForEach(AppConfig.supportedCurrencies) { currency in
                     Button {
                         store.selectedCode = currency.code
@@ -1063,7 +1063,7 @@ struct MenuContentView: View {
                 }
             }
 
-            Menu("📊 Alert Side: \(store.alertSide.title)") {
+            Menu("🎚 Alert Side: \(store.alertSide.title)") {
                 ForEach(AlertSide.allCases) { side in
                     Button {
                         store.onAlertSideChanged(side)
@@ -1080,7 +1080,7 @@ struct MenuContentView: View {
                 }
             }
 
-            Menu("📉 Alert Trigger: \(store.alertCondition.title)") {
+            Menu("🎯 Alert Trigger: \(store.alertCondition.title)") {
                 ForEach(AlertCondition.allCases) { condition in
                     Button {
                         store.onAlertConditionChanged(condition)
@@ -1097,7 +1097,7 @@ struct MenuContentView: View {
                 }
             }
 
-            Menu("🔔 Alert Settings") {
+            Menu("🔔 Alerts") {
                 Toggle(
                     "Enable Alerts",
                     isOn: Binding(
