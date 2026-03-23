@@ -16,6 +16,7 @@ VERSION="${VERSION:-1.0.0}"
 BUILD_ROOT="${BUILD_ROOT:-$HOME/DevLocalBuilds/BOC-Rate-Monitor}"
 SIGN_IDENTITY="${SIGN_IDENTITY:--}" # "-" = ad-hoc
 ICON_SOURCE="${ICON_SOURCE:-$PROJECT_ROOT/assets/app-icon.png}"
+ICON_ICNS_SOURCE="${ICON_ICNS_SOURCE:-$PROJECT_ROOT/assets/app-icon.icns}"
 ICON_NAME="AppIcon"
 
 echo "==> Project: $PROJECT_ROOT"
@@ -48,7 +49,10 @@ mkdir -p "$APP_DIR/Contents/MacOS" "$RESOURCES_DIR"
 cp ".build/release/$BIN_NAME" "$APP_DIR/Contents/MacOS/$APP_NAME"
 chmod +x "$APP_DIR/Contents/MacOS/$APP_NAME"
 
-if [[ -f "$ICON_SOURCE" ]]; then
+if [[ -f "$ICON_ICNS_SOURCE" ]]; then
+  echo "==> Use provided app icon (.icns)"
+  cp "$ICON_ICNS_SOURCE" "$RESOURCES_DIR/$ICON_NAME.icns"
+elif [[ -f "$ICON_SOURCE" ]]; then
   echo "==> Build app icon (.icns)"
   ICONSET_DIR="$BUILD_ROOT/$ICON_NAME.iconset"
   rm -rf "$ICONSET_DIR"
