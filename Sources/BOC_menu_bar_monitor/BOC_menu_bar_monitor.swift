@@ -84,6 +84,22 @@ enum AlertCondition: String, CaseIterable, Identifiable {
     }
 }
 
+enum ChartScaleMode: String, CaseIterable, Identifiable {
+    case autoScale
+    case fullRange
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .autoScale:
+            return "Auto Scale"
+        case .fullRange:
+            return "Full Range"
+        }
+    }
+}
+
 enum BOCRateServiceError: LocalizedError {
     case invalidResponse
     case parseFailed
@@ -200,6 +216,7 @@ struct StoredSettings: Codable {
     var alertThresholdText: String
     var launchAtLoginEnabled: Bool
     var dashboardSideRaw: String
+    var chartScaleModeRaw: String
 
     init(
         selectedCode: String,
@@ -208,7 +225,8 @@ struct StoredSettings: Codable {
         alertEnabled: Bool,
         alertThresholdText: String,
         launchAtLoginEnabled: Bool,
-        dashboardSideRaw: String
+        dashboardSideRaw: String,
+        chartScaleModeRaw: String
     ) {
         self.selectedCode = selectedCode
         self.alertSideRaw = alertSideRaw
@@ -217,6 +235,7 @@ struct StoredSettings: Codable {
         self.alertThresholdText = alertThresholdText
         self.launchAtLoginEnabled = launchAtLoginEnabled
         self.dashboardSideRaw = dashboardSideRaw
+        self.chartScaleModeRaw = chartScaleModeRaw
     }
 
     enum CodingKeys: String, CodingKey {
@@ -227,6 +246,7 @@ struct StoredSettings: Codable {
         case alertThresholdText
         case launchAtLoginEnabled
         case dashboardSideRaw
+        case chartScaleModeRaw
     }
 
     init(from decoder: Decoder) throws {
@@ -238,6 +258,7 @@ struct StoredSettings: Codable {
         alertThresholdText = try container.decodeIfPresent(String.self, forKey: .alertThresholdText) ?? ""
         launchAtLoginEnabled = try container.decodeIfPresent(Bool.self, forKey: .launchAtLoginEnabled) ?? false
         dashboardSideRaw = try container.decodeIfPresent(String.self, forKey: .dashboardSideRaw) ?? AlertSide.selling.rawValue
+        chartScaleModeRaw = try container.decodeIfPresent(String.self, forKey: .chartScaleModeRaw) ?? ChartScaleMode.autoScale.rawValue
     }
 }
 
@@ -617,6 +638,7 @@ final class RateStore: ObservableObject {
     @Published var alertCondition: AlertCondition = .dropBelow
     @Published var alertEnabled: Bool = false
     @Published var alertThresholdText: String = ""
+    @Published var chartScaleMode: ChartScaleMode = .autoScale
     @Published var launchAtLoginEnabled: Bool = false
     @Published private(set) var rates: [String: BOCRate] = [:]
     @Published private(set) var lastRefreshDate: Date?
@@ -635,7 +657,7 @@ final class RateStore: ObservableObject {
     private var lastAlertAt: Date = .distantPast
     private let minAlertInterval: TimeInterval = 180
     private var historyByCode: [String: [RateHistoryPoint]] = [:]
-    private var lastObservedValueByKey: [String: Double] = [:]
+    private var alertZoneStateByKey: [String: Bool] = [:]
     private var sellingTrendByCode: [String: TrendDirection] = [:]
 
     init() {
@@ -697,6 +719,7 @@ final class RateStore: ObservableObject {
 
     func refreshRates() async {
         do {
+            await updateNotificationStatus()
             let fetched = try await service.fetchRates()
             updateSellingTrends(oldRates: rates, newRates: fetched)
             rates = fetched
@@ -754,6 +777,36 @@ final class RateStore: ObservableObject {
     func onAlertThresholdChanged(_ text: String) {
         alertThresholdText = text
         resetCurrentAlertBaseline()
+        saveSettings()
+    }
+
+    func promptCustomAlertThreshold() {
+        let alert = NSAlert()
+        alert.messageText = "Set Alert Threshold"
+        alert.informativeText = "Enter target rate, e.g. 483.50"
+        alert.alertStyle = .informational
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Cancel")
+
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 220, height: 24))
+        field.placeholderString = "483.50"
+        field.stringValue = alertThresholdText
+        alert.accessoryView = field
+
+        let response = alert.runModal()
+        guard response == .alertFirstButtonReturn else { return }
+        onAlertThresholdChanged(field.stringValue)
+        infoMessage = "Threshold updated to \(thresholdDisplayText)"
+        errorMessage = nil
+    }
+
+    var thresholdDisplayText: String {
+        guard let threshold = parseThreshold(alertThresholdText) else { return "Not Set" }
+        return String(format: "%.2f", threshold)
+    }
+
+    func onChartScaleModeChanged(_ mode: ChartScaleMode) {
+        chartScaleMode = mode
         saveSettings()
     }
 
@@ -900,41 +953,34 @@ final class RateStore: ObservableObject {
     }
 
     private func maybeSendAlert() {
-        guard alertEnabled, let threshold = Double(alertThresholdText), threshold > 0, let rate = selectedRate else { return }
+        guard alertEnabled, let threshold = parseThreshold(alertThresholdText), threshold > 0, let rate = selectedRate else { return }
         guard notificationPermissionState == .authorized else { return }
 
         let key = "\(selectedCode)-\(alertSide.rawValue)"
         let value = (alertSide == .buying) ? rate.buyingRate : rate.sellingRate
-        let previous = lastObservedValueByKey[key]
-        lastObservedValueByKey[key] = value
 
-        let triggered: Bool
-        if let previous {
-            switch alertCondition {
-            case .dropBelow:
-                triggered = previous > threshold && value <= threshold
-            case .riseAbove:
-                triggered = previous < threshold && value >= threshold
-            }
-        } else {
-            // On first observation after enabling alerts, trigger if already at target.
-            switch alertCondition {
-            case .dropBelow:
-                triggered = value <= threshold
-            case .riseAbove:
-                triggered = value >= threshold
-            }
+        let inTargetZone: Bool
+        switch alertCondition {
+        case .dropBelow:
+            inTargetZone = value <= threshold
+        case .riseAbove:
+            inTargetZone = value >= threshold
         }
-        guard triggered else { return }
+
+        let wasInTargetZone = alertZoneStateByKey[key] ?? false
+        alertZoneStateByKey[key] = inTargetZone
+        guard inTargetZone, !wasInTargetZone else { return }
         guard Date().timeIntervalSince(lastAlertAt) > minAlertInterval else { return }
 
         lastAlertAt = Date()
         let sideTitle = (alertSide == .buying) ? "Buying" : "Selling"
-        let conditionText = (alertCondition == .dropBelow) ? "fell to" : "rose to"
+        let conditionText = (alertCondition == .dropBelow) ? "reached or fell below" : "reached or rose above"
         notifier.sendAlert(
             title: "\(selectedCurrency.code) \(sideTitle) Alert",
-            body: "Current \(sideTitle.lowercased()) rate \(format(rate: value)) \(conditionText) threshold \(format(rate: threshold))."
+            body: "Current \(sideTitle.lowercased()) rate \(format(rate: value)) \(conditionText) \(format(rate: threshold))."
         )
+        infoMessage = "Alert triggered at \(format(rate: value)) for threshold \(format(rate: threshold))."
+        errorMessage = nil
     }
 
     private func format(rate: Double) -> String {
@@ -970,6 +1016,7 @@ final class RateStore: ObservableObject {
         }
         alertSide = AlertSide(rawValue: settings.alertSideRaw) ?? .selling
         dashboardSide = AlertSide(rawValue: settings.dashboardSideRaw) ?? .selling
+        chartScaleMode = ChartScaleMode(rawValue: settings.chartScaleModeRaw) ?? .autoScale
         alertCondition = AlertCondition(rawValue: settings.alertConditionRaw) ?? .dropBelow
         alertEnabled = settings.alertEnabled
         alertThresholdText = settings.alertThresholdText
@@ -984,7 +1031,8 @@ final class RateStore: ObservableObject {
             alertEnabled: alertEnabled,
             alertThresholdText: alertThresholdText,
             launchAtLoginEnabled: launchAtLoginEnabled,
-            dashboardSideRaw: dashboardSide.rawValue
+            dashboardSideRaw: dashboardSide.rawValue,
+            chartScaleModeRaw: chartScaleMode.rawValue
         )
         localStore.saveSettings(settings)
     }
@@ -1015,7 +1063,14 @@ final class RateStore: ObservableObject {
 
     private func resetCurrentAlertBaseline() {
         let key = "\(selectedCode)-\(alertSide.rawValue)"
-        lastObservedValueByKey.removeValue(forKey: key)
+        alertZoneStateByKey.removeValue(forKey: key)
+    }
+
+    private func parseThreshold(_ text: String) -> Double? {
+        let normalized = text
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: ",", with: ".")
+        return Double(normalized)
     }
 
     private func refreshLaunchAtLoginStatus() {
@@ -1043,6 +1098,23 @@ struct MenuContentView: View {
         VStack(alignment: .leading, spacing: 10) {
             Button("Open Dashboard") {
                 openWindow(id: "dashboard")
+            }
+
+            Menu("📐 Chart Scale: \(store.chartScaleMode.title)") {
+                ForEach(ChartScaleMode.allCases) { mode in
+                    Button {
+                        store.onChartScaleModeChanged(mode)
+                    } label: {
+                        Label(
+                            title: { Text(mode.title) },
+                            icon: {
+                                if store.chartScaleMode == mode {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        )
+                    }
+                }
             }
 
             Menu("💹 Monitoring: \(store.selectedCurrency.code)") {
@@ -1105,14 +1177,10 @@ struct MenuContentView: View {
                         set: { store.onAlertEnabledChanged($0) }
                     )
                 )
-                TextField(
-                    "Threshold (e.g. 483.50)",
-                    text: Binding(
-                        get: { store.alertThresholdText },
-                        set: { store.onAlertThresholdChanged($0) }
-                    )
-                )
-                    .frame(width: 180)
+                Button("Set Custom Threshold...") {
+                    store.promptCustomAlertThreshold()
+                }
+                Text("Current Threshold: \(store.thresholdDisplayText)")
                 Divider()
                 Button("Request Notification Permission") {
                     Task {
@@ -1152,6 +1220,8 @@ struct MenuContentView: View {
             Text("7D Samples: \(store.sevenDaySamplesCount)")
                 .foregroundStyle(.secondary)
             Text("Auto Refresh: every \(Int(AppConfig.autoRefreshIntervalSeconds))s")
+                .foregroundStyle(.secondary)
+            Text("Chart Scale: \(store.chartScaleMode.title)")
                 .foregroundStyle(.secondary)
             Text("Notifications: \(store.notificationStatusText)")
                 .foregroundStyle(.secondary)
@@ -1238,6 +1308,16 @@ struct MainDashboardView: View {
                 .pickerStyle(.segmented)
                 .frame(width: 220)
 
+                Picker("Y-Axis", selection: Binding(
+                    get: { store.chartScaleMode },
+                    set: { store.onChartScaleModeChanged($0) }
+                )) {
+                    Text("Auto Scale").tag(ChartScaleMode.autoScale)
+                    Text("Full Range").tag(ChartScaleMode.fullRange)
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 240)
+
                 Spacer()
 
                 Button("Refresh") {
@@ -1292,6 +1372,43 @@ struct MainDashboardView: View {
                 }
             }
 
+            HStack(spacing: 12) {
+                Picker("Alert Side", selection: Binding(
+                    get: { store.alertSide },
+                    set: { store.onAlertSideChanged($0) }
+                )) {
+                    Text("Selling").tag(AlertSide.selling)
+                    Text("Buying").tag(AlertSide.buying)
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 220)
+
+                Picker("Trigger", selection: Binding(
+                    get: { store.alertCondition },
+                    set: { store.onAlertConditionChanged($0) }
+                )) {
+                    Text("Drop Below").tag(AlertCondition.dropBelow)
+                    Text("Rise Above").tag(AlertCondition.riseAbove)
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 260)
+
+                TextField(
+                    "Threshold",
+                    text: Binding(
+                        get: { store.alertThresholdText },
+                        set: { store.onAlertThresholdChanged($0) }
+                    )
+                )
+                .textFieldStyle(.roundedBorder)
+                .frame(width: 140)
+
+                Text("Current: \(store.thresholdDisplayText)")
+                    .foregroundStyle(.secondary)
+
+                Spacer()
+            }
+
             HStack(spacing: 10) {
                 Button("Export CSV") {
                     store.exportSevenDayCSV()
@@ -1327,6 +1444,14 @@ struct ChartCardView: View {
     var body: some View {
         let points = store.chartDataForSelected()
         let regPoints = store.chartRegressionDataForSelected()
+        let yDomain: ClosedRange<Double> = {
+            switch store.chartScaleMode {
+            case .autoScale:
+                return smartYDomain(points: points, regressionPoints: regPoints, side: store.dashboardSide)
+            case .fullRange:
+                return fullRangeYDomain(points: points, regressionPoints: regPoints, side: store.dashboardSide)
+            }
+        }()
 
         GroupBox {
             if points.count < 2 {
@@ -1360,6 +1485,7 @@ struct ChartCardView: View {
                         .lineStyle(StrokeStyle(lineWidth: 2, dash: [8, 8]))
                     }
                 }
+                .chartYScale(domain: yDomain)
                 .chartYAxis {
                     AxisMarks(position: .leading)
                 }
@@ -1373,6 +1499,80 @@ struct ChartCardView: View {
 
     private func chartValue(point: RateHistoryPoint, side: AlertSide) -> Double {
         side == .buying ? point.buyingRate : point.sellingRate
+    }
+
+    private func smartYDomain(
+        points: [RateHistoryPoint],
+        regressionPoints: [RateHistoryPoint],
+        side: AlertSide
+    ) -> ClosedRange<Double> {
+        let rateValues = points.map { chartValue(point: $0, side: side) }
+        let regressionValues = regressionPoints.map { $0.sellingRate }
+        let allValues = rateValues + regressionValues
+        guard !allValues.isEmpty else { return 0...1 }
+
+        let sorted = allValues.sorted()
+        let recent = Array(rateValues.suffix(min(80, rateValues.count)))
+
+        let coreMin: Double
+        let coreMax: Double
+        if sorted.count >= 40 {
+            coreMin = percentile(sorted, 0.05)
+            coreMax = percentile(sorted, 0.95)
+        } else {
+            coreMin = sorted.first ?? 0
+            coreMax = sorted.last ?? 1
+        }
+
+        let recentMin = recent.min() ?? coreMin
+        let recentMax = recent.max() ?? coreMax
+
+        var lower = min(coreMin, recentMin)
+        var upper = max(coreMax, recentMax)
+
+        let mean = allValues.reduce(0, +) / Double(allValues.count)
+        let variance = allValues.map { pow($0 - mean, 2) }.reduce(0, +) / Double(allValues.count)
+        let sigma = sqrt(variance)
+        let observedSpan = max(upper - lower, 0)
+        let minSpan = max(abs(mean) * 0.0008, sigma * 6, 0.08)
+        let targetSpan = max(observedSpan, minSpan)
+        let center = (upper + lower) / 2
+        let padding = max(targetSpan * 0.15, 0.02)
+
+        lower = center - targetSpan / 2 - padding
+        upper = center + targetSpan / 2 + padding
+        if lower == upper {
+            lower -= 0.5
+            upper += 0.5
+        }
+        return lower...upper
+    }
+
+    private func fullRangeYDomain(
+        points: [RateHistoryPoint],
+        regressionPoints: [RateHistoryPoint],
+        side: AlertSide
+    ) -> ClosedRange<Double> {
+        let rateValues = points.map { chartValue(point: $0, side: side) }
+        let regressionValues = regressionPoints.map { $0.sellingRate }
+        let allValues = rateValues + regressionValues
+        guard let minValue = allValues.min(), let maxValue = allValues.max() else { return 0...1 }
+        let span = max(maxValue - minValue, 0.06)
+        let pad = max(span * 0.18, 0.02)
+        return (minValue - pad)...(maxValue + pad)
+    }
+
+    private func percentile(_ sortedValues: [Double], _ p: Double) -> Double {
+        guard !sortedValues.isEmpty else { return 0 }
+        let clamped = min(max(p, 0), 1)
+        let index = clamped * Double(sortedValues.count - 1)
+        let lowerIndex = Int(floor(index))
+        let upperIndex = Int(ceil(index))
+        if lowerIndex == upperIndex {
+            return sortedValues[lowerIndex]
+        }
+        let weight = index - Double(lowerIndex)
+        return sortedValues[lowerIndex] * (1 - weight) + sortedValues[upperIndex] * weight
     }
 }
 
