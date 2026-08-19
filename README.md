@@ -1,3 +1,5 @@
+
+
 # BOC-Rate-Monitor
 
 [English Version](README_EN.md)
@@ -27,7 +29,7 @@
 
 ## 下载与安装
 
-从 GitHub Releases 下载 `.dmg`，拖入 `Applications` 后运行。
+从 GitHub Releases 下载 `.dmg`，拖入 `Applications` 后运行（需 macOS 13.0 及以上）。
 
 ### 无 Apple Developer 账号签名时（手动放行）
 
@@ -52,4 +54,3 @@ open "/Applications/BOC-Rate-Monitor.app"
 
 - 许可证：MIT
 - 欢迎 Star / Issue / PR
-
